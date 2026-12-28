@@ -1,0 +1,123 @@
+// ESP32 water level monitor: HC-SR04 + LEDs + buzzer + I2C LCD + pump relay + Blynk
+#define BLYNK_TEMPLATE_ID   "TEMPLATE ID"
+#define BLYNK_TEMPLATE_NAME "Water Level Indicator"
+#define BLYNK_AUTH_TOKEN    "TOKEN"
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+const char WIFI_SSID[] = "WIFI";
+const char WIFI_PASS[] = "PASSWORD";
+
+const int TRIG_PIN = 5, ECHO_PIN = 18;   // ECHO through a voltage divider
+const int LED_LOW = 25, LED_MID = 26, LED_FULL = 27;
+const int BUZZER_PIN = 14, RELAY_PIN = 33;
+const bool RELAY_ACTIVE_LOW = true;      // flip if your relay works the other way
+
+const float EMPTY_DIST = 30.0, FULL_DIST = 5.0;  // cm, measure for your tank
+const float PUMP_ON_LEVEL = 30.0, PUMP_OFF_LEVEL = 90.0;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);      // try 0x3F if the screen stays blank
+BlynkTimer timer;
+bool pumpOn = false;
+
+void setPump(bool on) {
+  pumpOn = on;
+  digitalWrite(RELAY_PIN, (on != RELAY_ACTIVE_LOW) ? HIGH : LOW);
+}
+
+float readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  return duration ? duration * 0.0343f / 2.0f : -1.0f;
+}
+
+float averageDistance() {
+  float sum = 0;
+  int count = 0;
+  for (int i = 0; i < 5; i++) {
+    float d = readDistanceCm();
+    if (d > 0) { sum += d; count++; }
+    delay(60);
+  }
+  return count ? sum / count : -1.0f;
+}
+
+void showLcd(const char *line1, const char *line2) {
+  char buf[17];
+  lcd.setCursor(0, 0);
+  snprintf(buf, sizeof(buf), "%-16s", line1);
+  lcd.print(buf);
+  lcd.setCursor(0, 1);
+  snprintf(buf, sizeof(buf), "%-16s", line2);
+  lcd.print(buf);
+}
+
+void updateSystem() {
+  float dist = averageDistance();
+
+  if (dist < 0) {                        // fail safe: everything off
+    setPump(false);
+    digitalWrite(LED_LOW, LOW);
+    digitalWrite(LED_MID, LOW);
+    digitalWrite(LED_FULL, LOW);
+    digitalWrite(BUZZER_PIN, LOW);
+    showLcd("Sensor error", "Pump OFF");
+    Serial.println("Sensor error");
+    if (Blynk.connected()) Blynk.virtualWrite(V1, 0);
+    return;
+  }
+
+  float level = constrain((EMPTY_DIST - dist) / (EMPTY_DIST - FULL_DIST) * 100.0f, 0.0f, 100.0f);
+
+  // Hysteresis: start when low, stop when full, otherwise keep state
+  if (level <= PUMP_ON_LEVEL) setPump(true);
+  else if (level >= PUMP_OFF_LEVEL) setPump(false);
+
+  bool full = level >= PUMP_OFF_LEVEL;
+  digitalWrite(LED_LOW, level <= PUMP_ON_LEVEL);
+  digitalWrite(LED_MID, level > PUMP_ON_LEVEL && !full);
+  digitalWrite(LED_FULL, full);
+  digitalWrite(BUZZER_PIN, full);
+
+  char line1[17];
+  snprintf(line1, sizeof(line1), "Level: %.0f%%", level);
+  showLcd(line1, pumpOn ? "Pump: ON" : "Pump: OFF");
+  Serial.printf("Distance: %.1f cm | Level: %.0f%% | Pump: %d\n", dist, level, pumpOn);
+
+  if (Blynk.connected()) {
+    Blynk.virtualWrite(V0, (int)level);
+    Blynk.virtualWrite(V1, pumpOn ? 1 : 0);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  setPump(false);                        // set the level before enabling output
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(LED_LOW, OUTPUT);
+  pinMode(LED_MID, OUTPUT);
+  pinMode(LED_FULL, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  lcd.init();                            // SDA 21, SCL 22
+  lcd.backlight();
+  showLcd("Water Level", "Starting...");
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);      // non-blocking, runs without WiFi too
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  timer.setInterval(1000L, updateSystem);
+}
+
+void loop() {
+  if (WiFi.status() == WL_CONNECTED) Blynk.run();
+  timer.run();
+}
